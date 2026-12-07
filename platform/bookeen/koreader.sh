@@ -1,4 +1,7 @@
 #!/bin/sh
+
+# Sync system clock from hardware RTC on startup
+/sbin/hwclock -u -s >/dev/null 2>&1
 #
 # KOReader launcher for Bookeen Cybook devices.
 # The install directory must be the working directory because KOReader and
@@ -113,6 +116,30 @@ while [ ${RETURN_VALUE} -ne 0 ]; do
 
     ./reader.lua "$@" >>crash.log 2>&1
     RETURN_VALUE=$?
+
+    # Handle USB Mass Storage mode (exit code 86 from MassStorage:start)
+    if [ "${RETURN_VALUE}" -eq 86 ]; then
+        cp -f "${KOREADER_DIR}/resources/bookeen/usb_connected.bmp" /tmp/usb_connected.bmp 2>/dev/null
+        cd /tmp || exit 1
+        sync
+        umount -f /mnt/fat >/dev/null 2>&1
+        /etc/init.d/mass_storage.sh start >/dev/null 2>&1
+        [ -e /tmp/usb_connected.bmp ] && ko_splash /tmp/usb_connected.bmp
+
+        sleep 2
+        while [ "$(cat /sys/class/power_supply/usb/online 2>/dev/null)" = "1" ] || \
+              [ "$(cat /sys/class/power_supply/ac/online 2>/dev/null)" = "1" ]; do
+            sleep 1
+        done
+
+        /etc/init.d/mass_storage.sh stop >/dev/null 2>&1
+        fsck.fat -avw /dev/fat >/dev/null 2>&1
+        sync
+        mount /dev/fat /mnt/fat >/dev/null 2>&1
+        cd "${KOREADER_DIR}" || exit 1
+        RETURN_VALUE=85
+        continue
+    fi
 
     # Do not reopen a document that may have caused the crash.
     set --

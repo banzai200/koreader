@@ -11,6 +11,7 @@ local Bookeen_PowerD = BasePowerD:new{
 }
 
 function Bookeen_PowerD:init()
+    BasePowerD.init(self)
 end
 
 function Bookeen_PowerD:frontlightIntensityHW()
@@ -28,6 +29,14 @@ function Bookeen_PowerD:setIntensityHW(intensity)
     local std_out = io.popen('/bin/frontlight ' .. tostring(inv_intensity))
     if std_out then
         std_out:close()
+    end
+    if G_reader_settings then
+        if intensity > 0 then
+            G_reader_settings:saveSetting("frontlight_intensity", math.max(10, intensity))
+            G_reader_settings:saveSetting("frontlight_enabled", true)
+        else
+            G_reader_settings:saveSetting("frontlight_enabled", false)
+        end
     end
     self:_decideFrontlightState()
 end

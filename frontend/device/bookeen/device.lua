@@ -112,6 +112,9 @@ local Bookeen = Generic:extend{
     canReboot = yes,
     canPowerOff = yes,
     canSuspend = yes,
+    canSetDateTime = yes,
+    canToggleMassStorage = yes,
+    hasGSensor = yes,
     canHWInvert = no,
     isTouchDevice = yes,
     isAlwaysPortrait = yes,
@@ -202,14 +205,45 @@ function Bookeen:initNetworkManager(NetworkMgr)
     NetworkMgr:setWirelessBackend(
         "wpa_supplicant", {ctrl_interface = "/var/run/wpa_supplicant/wlan0"})
 
+    local function syncTimeFromHTTP()
+        local function trySync(attempt)
+            local http = require("socket.http")
+            http.TIMEOUT = 5
+            local _, code, headers = http.request("http://example.com")
+            local date_str = headers and headers["date"]
+            if date_str then
+                local months = {Jan=1,Feb=2,Mar=3,Apr=4,May=5,Jun=6,Jul=7,Aug=8,Sep=9,Oct=10,Nov=11,Dec=12}
+                local d, m, y, H, M, S = date_str:match("%a+, (%d+) (%a+) (%d+) (%d+):(%d+):(%d+)")
+                if d and months[m] then
+                    local utc_ts = os.time{year=tonumber(y), month=months[m], day=tonumber(d), hour=tonumber(H), min=tonumber(M), sec=tonumber(S)}
+                    local local_offset = os.difftime(os.time(os.date("*t", utc_ts)), os.time(os.date("!*t", utc_ts)))
+                    local t = os.date("*t", utc_ts + local_offset)
+                    self:setDateTime(t.year, t.month, t.day, t.hour, t.min, t.sec)
+                    logger.info("Bookeen: time synced from HTTP:", os.date("%Y-%m-%d %H:%M:%S"))
+                    return
+                end
+            end
+            logger.dbg("Bookeen: HTTP time sync attempt", attempt, "failed, code:", tostring(code))
+            if attempt < 3 and UIManager then
+                UIManager:scheduleIn(4, function() trySync(attempt + 1) end)
+            end
+        end
+
+        if UIManager then
+            UIManager:scheduleIn(5, function() trySync(1) end)
+        end
+    end
+
     function NetworkMgr:obtainIP()
         os.execute("./obtain-ip.sh")
+        syncTimeFromHTTP()
     end
     function NetworkMgr:releaseIP()
         os.execute("./release-ip.sh")
     end
     function NetworkMgr:restoreWifiAsync()
         os.execute("./restore-wifi-async.sh")
+        syncTimeFromHTTP()
     end
 
     NetworkMgr.isWifiOn = NetworkMgr.sysfsWifiOn
@@ -236,6 +270,21 @@ function Bookeen:initEventAdjustHooks()
             self.input.adjustTouchSwitchAxesAndMirrorX,
             (self.screen:getWidth() - 1)
         )
+    end
+end
+
+local function setBookeenAccelerometer(enable)
+    local val = enable and "1" or "0"
+    local base = "/sys/bus/i2c/drivers/knxjif"
+    if lfs.attributes(base, "mode") == "directory" then
+        for entry in lfs.dir(base) do
+            if entry:match("^%d+%-%x+$") then
+                local knob = base .. "/" .. entry .. "/enable"
+                if lfs.attributes(knob, "mode") == "file" then
+                    ffiUtil.writeToSysfs(val, knob)
+                end
+            end
+        end
     end
 end
 
@@ -296,7 +345,22 @@ function Bookeen:init()
     -- nothing until its `enable` sysfs knob is written anyway. It is opened only so
     -- the fd exists, so failing to open it is in no way fatal.
     if lfs.attributes("/dev/input/event3", "mode") == "char device" then
+        setBookeenAccelerometer(true)
         self.input:open("/dev/input/event3")
+        local orientation_map = {
+            [0]  = 0, -- Portrait (DEVICE_ROTATED_UPRIGHT)
+            [15] = 3, -- Landscape (DEVICE_ROTATED_COUNTER_CLOCKWISE)
+        }
+        self.input:registerEventAdjustHook(function(this, ev)
+            if ev.type == 3 and ev.code == 16 then
+                local rot = orientation_map[ev.value]
+                if rot ~= nil and UIManager and not self.screen_saver_mode then
+                    if not G_reader_settings:isTrue("input_ignore_gsensor") then
+                        UIManager:broadcastEvent(Event:new("SetRotationMode", rot))
+                    end
+                end
+            end
+        end)
     else
         logger.dbg("Bookeen: no accelerometer at /dev/input/event3, skipping")
     end
@@ -314,6 +378,16 @@ function Bookeen:init()
     self.screen.cur_rotation_mode = rotation_mode
 
     Generic.init(self)
+
+    local saved = G_reader_settings:readSetting("frontlight_intensity")
+    local target = (saved ~= nil and saved >= 10) and saved or 10
+    local enabled = G_reader_settings:readSetting("frontlight_enabled")
+    if enabled == false then
+        self.powerd:setIntensity(target)
+        self.powerd:turnOffFrontlight()
+    else
+        self.powerd:setIntensity(target)
+    end
 end
 
 function Bookeen:supportsScreensaver() return true end
@@ -394,9 +468,13 @@ function Bookeen:setEventHandlers(uimgr)
     end
     UIManager.event_handlers.Charging = function()
         self:_beforeCharging()
+        self:usbPlugIn()
         -- Plug/unplug wakes the device (the AXP20 IRQ is a wakeup source), so put it back.
         if self.screen_saver_mode and not self.screen_saver_lock then
             UIManager.event_handlers.Suspend()
+        elseif not self.screen_saver_mode then
+            local MassStorage = require("ui/elements/mass_storage")
+            MassStorage:start()
         end
     end
     UIManager.event_handlers.NotCharging = function()
@@ -422,6 +500,7 @@ function Bookeen:setEventHandlers(uimgr)
 end
 
 function Bookeen:suspend()
+    setBookeenAccelerometer(false)
     if self:hasWifiToggle() then
         local network_manager = require("ui/network/manager")
         if network_manager:isWifiOn() then
@@ -444,6 +523,7 @@ end
 
 function Bookeen:resume()
     UIManager:unschedule(self.suspend)
+    setBookeenAccelerometer(true)
 end
 
 function Bookeen:powerOff()
